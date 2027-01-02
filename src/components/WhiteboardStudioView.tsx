@@ -11,6 +11,7 @@ import {
   Grid,
   Hash,
   Highlighter,
+  Images,
   Maximize2,
   Minus,
   MousePointer,
@@ -39,6 +40,7 @@ import {
   makeId,
   pickLocalImageAsDataUrl,
   readImageFromClipboard,
+  saveImageToPhotoLibrary,
   saveImageWithDialog,
   saveWhiteboardAutosaveDisk,
 } from "../services/tauriBridge";
@@ -52,6 +54,7 @@ import { getText } from "../i18n";
 
 interface WhiteboardStudioViewProps {
   lang: LangCode;
+  isMobile?: boolean;
   isVisible?: boolean;
   defaultBoardBg: BoardBackground;
   exportPureBg?: boolean;
@@ -174,6 +177,7 @@ function drawInfiniteBackground(
 
 export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   lang,
+  isMobile = false,
   isVisible = true,
   defaultBoardBg,
   exportPureBg = false,
@@ -1318,7 +1322,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
           </button>
         </div>
 
-        <div className="wb-equal-row-4">
+        <div className={`wb-equal-row-4 ${isMobile ? "wb-mobile-5-actions" : ""}`}>
           <button
             className="btn btn-sm btn-outline"
             onClick={() => {
@@ -1343,6 +1347,29 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
           >
             <Download size={14} /> {t.board.exportImg}
           </button>
+          {isMobile && (
+            <button
+              className="btn btn-sm btn-secondary"
+              onClick={async () => {
+                const out = exportCleanComposite();
+                if (!out) return;
+                try {
+                  await saveImageToPhotoLibrary(out);
+                  onToast(
+                    lang === "zh"
+                      ? "已保存涂鸦图像至系统相册"
+                      : "Saved drawing to Photo Album",
+                    "success"
+                  );
+                } catch (err) {
+                  onToast(String(err), "error");
+                }
+              }}
+            >
+              <Images size={14} />{" "}
+              {lang === "zh" ? "保存到相册" : "Save to Album"}
+            </button>
+          )}
           <button className="btn btn-sm btn-primary" onClick={handleCopyBoard}>
             <ClipboardCheck size={14} /> {t.board.copyImg}
           </button>
@@ -1500,6 +1527,30 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
           >
             <Download size={14} /> {t.board.exportImg}
           </button>
+          {isMobile && (
+            <button
+              className="ctx-menu-item"
+              onClick={async () => {
+                setBoardCtxMenu(null);
+                const out = exportCleanComposite();
+                if (!out) return;
+                try {
+                  await saveImageToPhotoLibrary(out);
+                  onToast(
+                    lang === "zh"
+                      ? "已保存涂鸦图像至系统相册"
+                      : "Saved drawing to Photo Album",
+                    "success"
+                  );
+                } catch (err) {
+                  onToast(String(err), "error");
+                }
+              }}
+            >
+              <Images size={14} />{" "}
+              {lang === "zh" ? "保存到相册" : "Save to Album"}
+            </button>
+          )}
           <button
             className="ctx-menu-item"
             onClick={() => {

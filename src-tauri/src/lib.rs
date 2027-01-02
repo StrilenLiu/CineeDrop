@@ -836,12 +836,21 @@ pub fn run() {
                             }
                         }
                     }
+                    // v0.51.0 Item #1:
+                    // 1) If auto_start is already enabled from an older version, silently refresh the OS startup entry
+                    //    so `--autostart` is present in Registry / LaunchAgent / .desktop.
+                    // 2) Show & focus the main window ALWAYS on manual launch (no `--autostart`) OR first launch of
+                    //    a fresh install / version upgrade — EVEN WHEN `start_minimized` is enabled!
+                    // 3) Only hide silently to tray when genuinely launched by OS boot (`--autostart`) with `start_minimized: true`.
+                    if initial_cfg.auto_start {
+                        std::thread::spawn(|| {
+                            settings::apply_os_auto_start(true);
+                        });
+                    }
                     let is_first_launch = settings_state
                         .consume_first_launch_for_version(env!("CARGO_PKG_VERSION"));
-                    // v0.50.0 Item #1: First install & first launch after upgrading a new version ALWAYS show & focus
-                    // the main UI immediately (even if `start_minimized` was previously enabled in saved settings)!
-                    // On subsequent launches, respect `start_minimized` (or show & focus cleanly when disabled).
-                    if initial_cfg.start_minimized && !is_first_launch {
+                    let is_os_autostart = std::env::args().any(|a| a == "--autostart");
+                    if initial_cfg.start_minimized && is_os_autostart && !is_first_launch {
                         #[cfg(target_os = "linux")]
                         {
                             if tray_ok && linux_status_notifier_active() {
@@ -950,6 +959,7 @@ pub fn run() {
             p2p::open_multiple_files,
             p2p::open_file_folder,
             p2p::open_multiple_folders,
+            p2p::save_image_to_photo_library,
             p2p::copy_files_to_directory,
             p2p::start_native_file_drag,
             p2p::pick_files_and_folders_native,

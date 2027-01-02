@@ -209,8 +209,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [iosIcloudDownloadsPath, setIosIcloudDownloadsPath] = useState<string | null>(null);
   const [iosIcloudDocumentsPath, setIosIcloudDocumentsPath] = useState<string | null>(null);
 
-  // Diagnostic Logs Viewer modal (Item #4 + v0.42.0 Item #16 filter pills + v0.43.0 Item #3 sort toggle)
+  // Diagnostic Logs Viewer modal (Item #4 + v0.42.0 Item #16 filter pills + v0.43.0 Item #3 sort toggle + v0.51.0 Item #8 backup prompt)
   const [showLogsModal, setShowLogsModal] = useState(false);
+  const [showClearLogsConfirm, setShowClearLogsConfirm] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logFilter, setLogFilter] = useState<
     "all" | "toast" | "network" | "errors"
@@ -402,7 +403,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        if (showLogsModal) {
+        if (showClearLogsConfirm) {
+          setShowClearLogsConfirm(false);
+        } else if (showLogsModal) {
           setShowLogsModal(false);
         } else if (showMobileDirPicker) {
           setShowMobileDirPicker(false);
@@ -411,7 +414,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           onClose();
         }
       } else if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-        if (showLogsModal || showMobileDirPicker || saving) return;
+        if (showClearLogsConfirm || showLogsModal || showMobileDirPicker || saving) return;
         const activeEl = document.activeElement as HTMLElement | null;
         const tag = activeEl?.tagName?.toUpperCase() || "";
         // Do not intercept Enter when user is typing in textarea, pressing a specific button, or selecting a dropdown option
@@ -698,7 +701,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.50.0)
+            (v0.51.0)
           </h3>
         </div>
 
@@ -2765,7 +2768,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                   <button
                     className="btn btn-sm btn-outline"
-                    onClick={handleClearLogs}
+                    disabled={logs.length === 0}
+                    onClick={() => setShowClearLogsConfirm(true)}
                   >
                     <Trash2 size={13} /> {t.settings.clearLogsBtn}
                   </button>
@@ -2915,6 +2919,67 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 ));
               })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clear Logs Backup-Reminder Confirmation Modal (v0.51.0 Item #8) */}
+      {showClearLogsConfirm && (
+        <div
+          className="modal-backdrop backup-confirm-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowClearLogsConfirm(false);
+          }}
+        >
+          <div
+            className="glass-card backup-confirm-modal-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header-bar settings-modal-header">
+              <h3>
+                <AlertTriangle size={18} className="warn-icon" />{" "}
+                {isZh ? "确认清空运行日志" : "Clear Diagnostic Logs?"}
+              </h3>
+              <button
+                className="btn btn-sm btn-ghost modal-close-x-btn"
+                onClick={() => setShowClearLogsConfirm(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <p className="backup-confirm-desc">
+              {isZh
+                ? "清空后将永久删除当前全部运行日志记录且无法恢复。建议先点击「另存备份」导出保存，确认后再执行清空。"
+                : "This will permanently delete all diagnostic log entries and cannot be undone. Consider exporting a backup first."}
+            </p>
+            <div className="btn-group-equal-3 backup-confirm-actions">
+              <button
+                className="btn btn-sm btn-outline"
+                onClick={handleExportLogs}
+              >
+                <Download size={13} /> {isZh ? "另存备份" : "Backup"}
+              </button>
+              <button
+                className="btn btn-sm btn-outline"
+                onClick={() => setShowClearLogsConfirm(false)}
+              >
+                <X size={13} /> {isZh ? "取消" : "Cancel"}
+              </button>
+              <button
+                className="btn btn-sm btn-danger-outline"
+                onClick={async () => {
+                  await handleClearLogs();
+                  setShowClearLogsConfirm(false);
+                  onToast(
+                    isZh ? "已清空全部运行日志" : "Cleared all diagnostic logs",
+                    "info"
+                  );
+                }}
+              >
+                <Trash2 size={13} /> {isZh ? "确认清空" : "Clear"}
+              </button>
             </div>
           </div>
         </div>

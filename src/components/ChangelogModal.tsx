@@ -49,7 +49,37 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.50.0（当前版本 · 2027-01）</h4>
+                <h4>🚀 v0.51.0（当前版本 · 2027-01）</h4>
+                <ul>
+                  <li>
+                    <strong>手动启动必显主界面 &amp; 仅系统开机自启静默隐藏</strong>：精调桌面端启动显隐逻辑——即使开启了「开机自动隐藏」，每次手动双击或全新安装/升级后首次启动都会立即显示并聚焦主窗口；仅当由操作系统随开机自动拉起（携带 <code>--autostart</code>）时才自动静默最小化至托盘，且启动时自动为旧版配置补齐参数。
+                  </li>
+                  <li>
+                    <strong>彻底根治发送端完成后残留「正在接收 99.5%」幽灵进度条</strong>：为跨网双向状态同步协议 <code>TransferStatusSync</code> 增加 <code>sender_role</code> 方向标记并记录近期已完成的出站 <code>transfer_id</code>，彻底拦截接收端延迟到达的 99.5% 状态包误触发发送端创建幽灵接收条。
+                  </li>
+                  <li>
+                    <strong>Android 端原生文件直开与系统相册/下载零权限导出</strong>：在 Android 内置本地 <code>FileProvider + MediaStore</code> 原生桥接服务——点击收发记录「打开 / 打开目录」可直接调用系统对应应用打开单/多个文件或定位目录；收到照片/视频自动同步写入系统相册（<code>Pictures/CineeCatch|CineeDrop</code>），收到其他文件自动同步至公开下载目录（<code>Download/CineeCatch|CineeDrop</code>），Android 10–16 无需繁琐手工授权即可在相册与文件管理器直接查看。
+                  </li>
+                  <li>
+                    <strong>修复 iOS 多文件打开失败 &amp; 原生系统菜单全中文化</strong>：iOS 批量打开多个历史文件由循环弹窗改为一次性打包全部 <code>NSURL</code> 唤起原生分享预览面板；在 iOS 主程序与 ShareExtension 的 <code>Info.plist</code> 补齐 <code>zh-Hans</code> 多语言声明及 <code>.lproj</code> 语言包，输入框长按菜单（粘贴/全选/完成）与文件选择菜单（照片图库/拍照/选取文件）均自动跟随中文显示。
+                  </li>
+                  <li>
+                    <strong>修复共享剪贴板图像同步 &amp; 提升跨平台系统通知必达率</strong>：修复从浏览器、微信、QQ 复制图片时因同时携带伴随 URL/HTML 文本导致只同步文字不同步图像的问题，并补齐 iOS <code>UIPasteboard.image</code> 读取与多设备逐台容错分发；为文本/图像收发补齐系统通知推送，彻底修复 Windows 10/11 连续通知因复用托盘 ID 被系统静默合并及 macOS 旧 API 偶发丢通知问题。
+                  </li>
+                  <li>
+                    <strong>历史记录与日志清空前安全备份提醒 &amp; 简洁模式路径隐藏</strong>：在「历史收发记录」弹窗「导出另存」右侧新增等宽「清空记录」按钮，并在清空历史记录与清空运行日志前统一弹出备份提醒确认框（支持一键先「另存备份」再「确认清空」）；历史记录弹窗中的「本地文件：...json」路径仅在标准模式下展示，简洁模式下隐藏并移至桌面标题悬停提示。
+                  </li>
+                  <li>
+                    <strong>截图标注后仍可自由调整选区 &amp; 修复离线排队任务重复叠加</strong>：CineeCatch 截图框选并进入涂鸦/标注工具后，四角四边 8 锚点仍可随时拖动扩大或缩小选区范围；彻底排查并修复同名离线设备旧 ID 残留及连续点击导致离线排队任务重复叠加的问题。
+                  </li>
+                  <li>
+                    <strong>移动端体验打磨 &amp; CineeDrop 顶栏统一小方形按钮</strong>：CineeCatch 手机版图转文字识别结果框随文本字数自动撑高显示；移动端白板涂鸦操作栏与画布菜单新增一键「保存到相册」；CineeDrop 右上角「使用说明」「更新日志」「软件设置」统一为方角等宽边框按钮，并在窄窗或手机空间不足时智能同步切换为统一的纯图标小方形按钮。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.50.0</h4>
                 <ul>
                   <li>
                     <strong>全新安装及升级新版首次启动强制显示主界面</strong>：新增 <code>last_launched_version</code> 首次启动检测机制——无论是全新安装还是覆盖升级新版，第一次启动都会跳过「开启自动隐藏」并将主窗口立即前置显示与聚焦；后续常规启动仍正常遵循您的隐藏偏好，同时修复 CineeCatch 与 CineeDrop 共用开机自启注册项冲突的问题。
@@ -982,7 +1012,37 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.50.0 (Latest · Jan 2027)</h4>
+                <h4>🚀 v0.51.0 (Latest · Jan 2027)</h4>
+                <ul>
+                  <li>
+                    <strong>Visible Main Window on Manual &amp; First Launch</strong>: Refined desktop startup behavior so manual launches and first launches after install/upgrade ALWAYS show and focus the main window; &quot;Start Minimized&quot; only hides silently when launched by the OS on login (<code>--autostart</code>).
+                  </li>
+                  <li>
+                    <strong>Eliminated Phantom 99.5% Incoming Progress Bar on Sender</strong>: Added directional <code>sender_role</code> tagging and completed outgoing stream tracking to <code>TransferStatusSync</code> so delayed 99.5% receiver packets never spawn a phantom incoming bar on the sender.
+                  </li>
+                  <li>
+                    <strong>Android Native File Opening &amp; Zero-Permission Gallery/Downloads Export</strong>: Added local authenticated Android <code>FileProvider + MediaStore</code> bridge — opening single/multiple received files or folders now invokes native Android viewers directly, and received photos/files auto-export to Gallery (<code>Pictures/</code>) and Downloads (<code>Download/</code>) with zero runtime permissions needed on Android 10–16.
+                  </li>
+                  <li>
+                    <strong>iOS Multi-File Open Fix &amp; Native Simplified Chinese System Menus</strong>: Fixed opening &gt;1 file in iOS Transfer History by presenting all resolved <code>NSURL</code>s in one <code>UIActivityViewController</code>; added <code>zh-Hans</code> localization declarations and <code>.lproj</code> bundles to iOS app &amp; ShareExtension so native edit/picker menus display in Chinese.
+                  </li>
+                  <li>
+                    <strong>Shared Clipboard Image Sync &amp; Reliable OS Notifications</strong>: Fixed image clipboard detection when browsers/WeChat attach companion URL/HTML metadata, added iOS <code>UIPasteboard.image</code> fallback and resilient per-peer delivery; added OS notifications for text/image transfers and fixed Win10/11 consecutive balloon coalescing and macOS notification drops.
+                  </li>
+                  <li>
+                    <strong>Backup Prompt Before Clearing History/Logs &amp; Compact Path Hiding</strong>: Added an equal-width &quot;Clear&quot; button next to &quot;Export&quot; in Transfer History plus a backup-reminder confirmation modal before clearing either history or diagnostic logs; moved the local JSON file path bar to Standard Mode only (tooltip on desktop Compact Mode).
+                  </li>
+                  <li>
+                    <strong>Resizable Screenshot Crop After Drawing &amp; Offline Queue Deduplication</strong>: Kept the 8 crop resize handles active on the CineeCatch capture overlay even after drawing annotations; eliminated multiplying duplicate offline queue tasks caused by stale duplicate peer IDs or rapid taps.
+                  </li>
+                  <li>
+                    <strong>Mobile Polish &amp; CineeDrop Unified Square Header Buttons</strong>: Auto-growing mobile OCR result textarea; added &quot;Save to Album&quot; to mobile CineeCatch Whiteboard bar &amp; menu; unified CineeDrop top-right Guide/Changelog/Settings into consistent square outline buttons that smartly collapse together into uniform icon-only square buttons on narrow screens.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.50.0</h4>
                 <ul>
                   <li>
                     <strong>Guaranteed Visible Main Window on First Launch &amp; Upgrades</strong>: Added <code>last_launched_version</code> tracking so brand-new installs and the first launch after upgrading ALWAYS unminimize, show, and focus the main window (even when &quot;Start Minimized&quot; is enabled); subsequent launches continue honoring user preference, and CineeCatch / CineeDrop OS auto-start entries are now cleanly isolated.

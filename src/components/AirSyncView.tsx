@@ -488,6 +488,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const lastDomDragRef = useRef<{ x: number; y: number; ts: number } | null>(null);
   const [history, setHistory] = useState<TransferRecord[]>([]);
   const [showFullHistoryModal, setShowFullHistoryModal] = useState(false);
+  const [showClearHistoryConfirm, setShowClearHistoryConfirm] = useState(false);
   const [fullHistoryPath, setFullHistoryPath] = useState("");
   const [fullHistoryList, setFullHistoryList] = useState<TransferRecord[]>([]);
   const isVisibleRef = useRef(isVisible);
@@ -681,6 +682,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     null
   );
   const [expandingStaged, setExpandingStaged] = useState(false);
+  const stagedPushBusyRef = useRef(false);
 
   useEffect(() => {
     if (pendingSharedQueue.length === 0) {
@@ -777,17 +779,21 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   }, [lang, onToast]);
 
   useEffect(() => {
-    if (!showFullHistoryModal) return;
+    if (!showFullHistoryModal && !showClearHistoryConfirm) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        setShowFullHistoryModal(false);
+        if (showClearHistoryConfirm) {
+          setShowClearHistoryConfirm(false);
+        } else {
+          setShowFullHistoryModal(false);
+        }
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [showFullHistoryModal]);
+  }, [showFullHistoryModal, showClearHistoryConfirm]);
 
   useEffect(() => {
     if (!dirTagCtxMenu) return;
@@ -2069,27 +2075,58 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const toggleMergedPeer = (
     lanId: string | undefined,
     cloudId: string | undefined,
-    currentlySelected: boolean
+    currentlySelected: boolean,
+    deviceName?: string
   ) => {
     const nextChecked = !currentlySelected;
+    const normName = (deviceName || "").trim().toLowerCase();
+    // v0.51.0 Item #13: Find any duplicate device_ids sharing this device name so unchecking clears ALL stale
+    // ghost IDs and checking activates ONLY the current primary ID (never silently leaving old offline IDs checked!)
+    const matchingLanIds = normName
+      ? peersRef.current
+          .filter((p) => p.device_name.trim().toLowerCase() === normName)
+          .map((p) => p.device_id)
+      : [];
+    const matchingCloudIds = normName
+      ? cloudStatusRef.current.peers
+          .filter((cp) => cp.device_name.trim().toLowerCase() === normName)
+          .map((cp) => cp.device_id)
+      : [];
+
+    if (!nextChecked) {
+      const lanDrop = new Set<string>([...matchingLanIds, ...(lanId ? [lanId] : [])]);
+      const cloudDrop = new Set<string>([...matchingCloudIds, ...(cloudId ? [cloudId] : [])]);
+      for (const id of lanDrop) savePeerSyncPref(id, false);
+      for (const id of cloudDrop) savePeerSyncPref(id, false);
+      if (lanDrop.size > 0) {
+        setSelectedLanIds((prev) => prev.filter((x) => !lanDrop.has(x)));
+      }
+      if (cloudDrop.size > 0) {
+        setSelectedCloudIds((prev) => prev.filter((x) => !cloudDrop.has(x)));
+      }
+      return;
+    }
+
+    // When checking ON: explicitly uncheck any stale duplicate offline IDs with the same name first
+    const staleCloudDupes = matchingCloudIds.filter((id) => id !== cloudId);
+    for (const staleId of staleCloudDupes) {
+      savePeerSyncPref(staleId, false);
+    }
     if (lanId) {
-      savePeerSyncPref(lanId, nextChecked);
+      savePeerSyncPref(lanId, true);
       setSelectedLanIds((prev) =>
-        nextChecked
-          ? prev.includes(lanId)
-            ? prev
-            : [...prev, lanId]
-          : prev.filter((x) => x !== lanId)
+        prev.includes(lanId) ? prev : [...prev, lanId]
       );
     }
     if (cloudId) {
-      savePeerSyncPref(cloudId, nextChecked);
+      savePeerSyncPref(cloudId, true);
+      setSelectedCloudIds((prev) => {
+        const cleaned = prev.filter((x) => !staleCloudDupes.includes(x));
+        return cleaned.includes(cloudId) ? cleaned : [...cleaned, cloudId];
+      });
+    } else if (staleCloudDupes.length > 0) {
       setSelectedCloudIds((prev) =>
-        nextChecked
-          ? prev.includes(cloudId)
-            ? prev
-            : [...prev, cloudId]
-          : prev.filter((x) => x !== cloudId)
+        prev.filter((x) => !staleCloudDupes.includes(x))
       );
     }
   };
@@ -2911,23 +2948,40 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             cp.peer_checked_me !== false
         );
 
-    // v0.44.0 Item #11: Strict Sender-Checked & Hidden-Offline Isolation Principle!
+    // v0.44.0 Item #11 + v0.51.0 Item #13: Strict Sender-Checked, Hidden-Offline Isolation & Duplicate Prevention!
     // 1. If sender enabled "隐藏离线设备", hidden offline devices are NEVER targeted & NEVER enter the queue!
     // 2. Even when visible, sender MUST have explicitly checked the peer (`selCloud`/`selLan`)!
-    // 3. Also supports queuing checked online peers currently waiting for peer consent (`peer_checked_me === false`).
+    // 3. Deduplicate by BOTH deviceId AND normalized deviceName, and NEVER spawn an offline waiting job for a peer
+    //    whose normalized deviceName is already receiving online in this same transfer!
+    const onlineTargetIds = new Set<string>([
+      ...lanTargets.map((p) => p.device_id),
+      ...cloudTargets.map((cp) => cp.device_id),
+    ]);
+    const onlineTargetNames = new Set<string>([
+      ...lanTargets.map((p) => p.device_name.trim().toLowerCase()),
+      ...cloudTargets.map((cp) => cp.device_name.trim().toLowerCase()),
+    ]);
     const pendingWaitingTargets: Array<{
       deviceId: string;
       deviceName: string;
       reason: "offline" | "consent";
     }> = [];
     const seenWaitIds = new Set<string>();
+    const seenWaitNames = new Set<string>();
     const addWaitTarget = (
       deviceId: string,
       deviceName: string,
       reason: "offline" | "consent"
     ) => {
-      if (seenWaitIds.has(deviceId)) return;
+      const normName = deviceName.trim().toLowerCase();
+      if (onlineTargetIds.has(deviceId) || (normName && onlineTargetNames.has(normName))) {
+        return;
+      }
+      if (seenWaitIds.has(deviceId) || (normName && seenWaitNames.has(normName))) {
+        return;
+      }
       seenWaitIds.add(deviceId);
+      if (normName) seenWaitNames.add(normName);
       pendingWaitingTargets.push({ deviceId, deviceName, reason });
     };
 
@@ -3009,9 +3063,50 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         ? `${baseName(files[0])} 等 ${files.length} 个文件`
         : `${baseName(files[0])} (+${files.length - 1} files)`;
 
-    // Queue checked offline / awaiting-consent peer targets with clear Keep-App-Open reminder! (v0.44.0 Items #11 & #12)
+    // Queue checked offline / awaiting-consent peer targets with strict deduplication & Keep-App-Open reminder!
+    // (v0.44.0 Items #11 & #12 + v0.51.0 Item #13)
     if (pendingWaitingTargets.length > 0) {
+      const canonicalFilesSig = [...files]
+        .map((f) => baseName(f).toLowerCase())
+        .sort()
+        .join("\0");
+      const canonicalTargetDir = activeTargetDirRef.current.trim() || null;
+      const newlyQueued: typeof pendingWaitingTargets = [];
+      const alreadyQueued: typeof pendingWaitingTargets = [];
+
       for (const wt of pendingWaitingTargets) {
+        const wtNameLc = wt.deviceName.trim().toLowerCase();
+        const existingIdx = transferQueueRef.current.findIndex((q) => {
+          const w = q.waitingForOfflinePeer;
+          if (!w) return false;
+          const sameTarget =
+            w.deviceId === wt.deviceId ||
+            (wtNameLc && w.deviceName.trim().toLowerCase() === wtNameLc);
+          if (!sameTarget) return false;
+          if ((q.targetDir || null) !== canonicalTargetDir) return false;
+          const qSig = [...q.filePaths]
+            .map((f) => baseName(f).toLowerCase())
+            .sort()
+            .join("\0");
+          return qSig === canonicalFilesSig;
+        });
+
+        if (existingIdx !== -1) {
+          // Update existing waiting job metadata in place instead of creating duplicate cards!
+          transferQueueRef.current[existingIdx] = {
+            ...transferQueueRef.current[existingIdx],
+            filePaths: [...files],
+            relPaths,
+            waitingForOfflinePeer: {
+              deviceId: wt.deviceId,
+              deviceName: wt.deviceName,
+              reason: wt.reason,
+            },
+          };
+          alreadyQueued.push(wt);
+          continue;
+        }
+
         const offlineJob: QueuedTransferJob = {
           id: `qjob-wait-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           filePaths: [...files],
@@ -3024,7 +3119,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           snapshotLanIds: [],
           snapshotCloudIds: [wt.deviceId],
           targetSummary: wt.deviceName,
-          targetDir: activeTargetDirRef.current.trim() || null,
+          targetDir: canonicalTargetDir,
           fileSummary,
           waitingForOfflinePeer: {
             deviceId: wt.deviceId,
@@ -3033,20 +3128,31 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           },
         };
         transferQueueRef.current.push(offlineJob);
+        newlyQueued.push(wt);
       }
       setTransferQueue([...transferQueueRef.current]);
-      const names = pendingWaitingTargets.map((x) => x.deviceName).join("、");
-      const anyOffline = pendingWaitingTargets.some((x) => x.reason === "offline");
-      onToast(
-        lang === "zh"
-          ? anyOffline
-            ? `「${names}」当前离线，已加入排队队列（待上线后立即发送；请保持本机 ${appBrandZh} 运行，关闭程序队列将失效）`
-            : `「${names}」尚未回勾确认，已加入排队队列（对方勾选后立即发送；请保持本机运行）`
-          : anyOffline
-          ? `"${names}" is offline — queued to auto-send when online (keep ${appBrandEn} open; closing cancels the queue)`
-          : `"${names}" hasn't checked back yet — queued to auto-send once mutually checked`,
-        "info"
-      );
+      if (newlyQueued.length > 0) {
+        const names = newlyQueued.map((x) => x.deviceName).join("、");
+        const anyOffline = newlyQueued.some((x) => x.reason === "offline");
+        onToast(
+          lang === "zh"
+            ? anyOffline
+              ? `「${names}」当前离线，已加入排队队列（待上线后立即发送；请保持本机 ${appBrandZh} 运行，关闭程序队列将失效）`
+              : `「${names}」尚未回勾确认，已加入排队队列（对方勾选后立即发送；请保持本机运行）`
+            : anyOffline
+            ? `"${names}" is offline — queued to auto-send when online (keep ${appBrandEn} open; closing cancels the queue)`
+            : `"${names}" hasn't checked back yet — queued to auto-send once mutually checked`,
+          "info"
+        );
+      } else if (alreadyQueued.length > 0 && lanTargets.length === 0 && cloudTargets.length === 0) {
+        const names = alreadyQueued.map((x) => x.deviceName).join("、");
+        onToast(
+          lang === "zh"
+            ? `发往「${names}」的相同任务已在等待队列中，无需重复添加`
+            : `Same task for "${names}" is already queued (duplicate skipped)`,
+          "info"
+        );
+      }
     }
 
     if (lanTargets.length === 0 && cloudTargets.length === 0) {
@@ -3823,7 +3929,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       toggleMergedPeer(
                         mp.lanPeer?.device_id,
                         mp.cloudPeer?.device_id,
-                        isSelected
+                        isSelected,
+                        mp.device_name
                       );
                       if (!isSelected) {
                         onToast(
@@ -3838,7 +3945,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     toggleMergedPeer(
                       mp.lanPeer?.device_id,
                       mp.cloudPeer?.device_id,
-                      isSelected
+                      isSelected,
+                      mp.device_name
                     );
                   }}
                   onContextMenu={(e) => {
@@ -5183,7 +5291,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 className="btn btn-sm btn-primary btn-pill"
                 disabled={expandingStaged}
                 onClick={async () => {
+                  if (stagedPushBusyRef.current) return;
                   const rawEntries = [...pendingSharedQueue];
+                  if (rawEntries.length === 0) return;
+                  stagedPushBusyRef.current = true;
                   setExpandingStaged(true);
                   try {
                     const pairs = await expandPathsWithRel(rawEntries);
@@ -5205,6 +5316,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       setPendingSharedQueue([]);
                     }
                   } finally {
+                    stagedPushBusyRef.current = false;
                     setExpandingStaged(false);
                   }
                 }}
@@ -6383,14 +6495,20 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               onClick={(e) => e.stopPropagation()}
             >
               <div className="card-header-bar settings-modal-header">
-                <h3>
+                <h3
+                  title={
+                    !platform.is_mobile && fullHistoryPath
+                      ? `${lang === "zh" ? "本地文件：" : "Local file: "}${fullHistoryPath}`
+                      : undefined
+                  }
+                >
                   <ScrollText size={18} className="accent-icon" />{" "}
                   {lang === "zh"
                     ? `历史收发记录 (${fullHistoryList.length} 条)`
                     : `Transfer History File (${fullHistoryList.length})`}
                 </h3>
                 <div className="logs-header-actions">
-                  <div className="btn-group-equal-2">
+                  <div className="btn-group-equal-3">
                     <button
                       className="btn btn-sm btn-outline"
                       onClick={async () => {
@@ -6424,6 +6542,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       <Download size={13} />{" "}
                       {lang === "zh" ? "导出另存" : "Export"}
                     </button>
+                    <button
+                      className="btn btn-sm btn-outline"
+                      disabled={fullHistoryList.length === 0}
+                      onClick={() => setShowClearHistoryConfirm(true)}
+                    >
+                      <Trash2 size={13} />{" "}
+                      {lang === "zh" ? "清空记录" : "Clear"}
+                    </button>
                   </div>
                   <button
                     className="btn btn-sm btn-ghost modal-close-x-btn"
@@ -6433,7 +6559,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   </button>
                 </div>
               </div>
-              {fullHistoryPath && (
+              {fullHistoryPath && uiMode === "standard" && (
                 <div className="full-history-path-bar">
                   {lang === "zh" ? "本地文件：" : "File: "}
                   <code>{fullHistoryPath}</code>
@@ -6750,6 +6876,91 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <FolderOpen size={14} />{" "}
               {lang === "zh" ? "选择文件夹" : "Select Folders"}
             </button>
+          </div>,
+          document.body
+        )}
+
+      {/* Clear History Backup-Reminder Confirmation Modal (v0.51.0 Item #7) */}
+      {showClearHistoryConfirm &&
+        createPortal(
+          <div
+            className="modal-backdrop backup-confirm-backdrop"
+            onClick={() => setShowClearHistoryConfirm(false)}
+          >
+            <div
+              className="glass-card backup-confirm-modal-card"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="card-header-bar settings-modal-header">
+                <h3>
+                  <AlertTriangle size={18} className="warn-icon" />{" "}
+                  {lang === "zh" ? "确认清空历史收发记录" : "Clear Transfer History?"}
+                </h3>
+                <button
+                  className="btn btn-sm btn-ghost modal-close-x-btn"
+                  onClick={() => setShowClearHistoryConfirm(false)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <p className="backup-confirm-desc">
+                {lang === "zh"
+                  ? "清空后将永久删除全部历史收发记录且无法恢复。建议先点击「另存备份」导出保存，确认后再执行清空。"
+                  : "This will permanently clear all transfer history records and cannot be undone. Consider exporting a backup first."}
+              </p>
+              <div className="btn-group-equal-3 backup-confirm-actions">
+                <button
+                  className="btn btn-sm btn-outline"
+                  onClick={async () => {
+                    try {
+                      const txt = await p2pExportHistoryText();
+                      const saved = await saveHistoryWithDialog(txt);
+                      if (saved) {
+                        onToast(
+                          lang === "zh"
+                            ? `历史收发记录已另存备份至：${saved}`
+                            : `History backup saved to: ${saved}`,
+                          "success"
+                        );
+                      }
+                    } catch (err) {
+                      onToast(String(err), "error");
+                    }
+                  }}
+                >
+                  <Download size={13} />{" "}
+                  {lang === "zh" ? "另存备份" : "Backup"}
+                </button>
+                <button
+                  className="btn btn-sm btn-outline"
+                  onClick={() => setShowClearHistoryConfirm(false)}
+                >
+                  <X size={13} /> {lang === "zh" ? "取消" : "Cancel"}
+                </button>
+                <button
+                  className="btn btn-sm btn-danger-outline"
+                  onClick={async () => {
+                    try {
+                      const updated = await p2pClearHistory();
+                      setHistory(updated);
+                      setFullHistoryList([]);
+                      setShowClearHistoryConfirm(false);
+                      onToast(
+                        lang === "zh"
+                          ? "已清空全部历史收发记录"
+                          : "Cleared all transfer history",
+                        "info"
+                      );
+                    } catch (err) {
+                      onToast(String(err), "error");
+                    }
+                  }}
+                >
+                  <Trash2 size={13} />{" "}
+                  {lang === "zh" ? "确认清空" : "Clear"}
+                </button>
+              </div>
+            </div>
           </div>,
           document.body
         )}

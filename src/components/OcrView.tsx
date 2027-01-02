@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
@@ -314,6 +314,21 @@ export const OcrView: React.FC<OcrViewProps> = ({
     }
   };
 
+  const resultTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // v0.51.0 Item #17: Dynamically expand OCR result box to match text length on mobile / narrow screens!
+  useLayoutEffect(() => {
+    const ta = resultTextareaRef.current;
+    if (!ta) return;
+    if (window.innerWidth <= 860) {
+      ta.style.height = "auto";
+      const targetH = Math.max(220, Math.min(640, ta.scrollHeight + 12));
+      ta.style.height = `${targetH}px`;
+    } else {
+      ta.style.height = "";
+    }
+  }, [editableText, editingResult]);
+
   const handlePasteImg = async () => {
     try {
       const img = await readImageFromClipboard();
@@ -490,6 +505,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
 
         {editableText || editingResult ? (
           <textarea
+            ref={resultTextareaRef}
             autoFocus={editingResult && !editableText}
             className="ocr-result-textarea"
             title={t.ocr.placeholder}

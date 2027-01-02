@@ -319,6 +319,27 @@ jobs:
               s = s.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
           if "android:launchMode=" not in s:
               s = s.replace("<activity", '<activity android:launchMode="singleTask"', 1)
+          # v0.51.0 Item #10: Register FileProvider so Android can cleanly open ANY received file via ACTION_VIEW!
+          if "cinee_file_paths" not in s:
+              fp_xml = """
+              <provider
+                  android:name="androidx.core.content.FileProvider"
+                  android:authorities="${applicationId}.fileprovider"
+                  android:exported="false"
+                  android:grantUriPermissions="true">
+                  <meta-data
+                      android:name="android.support.FILE_PROVIDER_PATHS"
+                      android:resource="@xml/cinee_file_paths" />
+              </provider>
+          """
+              app_end = s.find("</application>")
+              if app_end != -1:
+                  s = s[:app_end] + fp_xml + s[app_end:]
+          if "WRITE_EXTERNAL_STORAGE" not in s:
+              perm_xml = '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n    '
+              app_start = s.find("<application")
+              if app_start != -1:
+                  s = s[:app_start] + perm_xml + s[app_start:]
           if "android.intent.action.SEND" not in s:
               intent_xml = """
               <intent-filter>

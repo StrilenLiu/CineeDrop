@@ -197,8 +197,21 @@ runs:
         python3 -B src-tauri/ios-share-extension/patch_project_yml.py src-tauri/gen/apple/project.yml "$VER_IOS"
         xcodegen generate --spec src-tauri/gen/apple/project.yml --project src-tauri/gen/apple
 
-        # 4. Configure iOS Local Network, Photo Library, Camera, Files App Sharing & ATS permissions (Host App Info.plist only!)
+        # 4. Configure iOS Local Network, Photo Library, Camera, Files App Sharing, ATS & Chinese System Menu Localizations (v0.51.0 Item #9)!
         for PLIST in src-tauri/gen/apple/*/Info.plist; do
+          if [ -f "$PLIST" ]; then
+            # Always register zh-Hans & en localizations on BOTH Host App & ShareExtension so native iOS menus
+            # ("粘贴/选择/全选/完成", "照片图库/拍照/选取文件") appear in Simplified Chinese on Chinese iPhones!
+            /usr/libexec/PlistBuddy -c "Delete :CFBundleDevelopmentRegion" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDevelopmentRegion string 'zh-Hans'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :CFBundleAllowMixedLocalizations" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleAllowMixedLocalizations bool true" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :CFBundleLocalizations" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations array" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:0 string 'zh-Hans'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:1 string 'zh-Hant'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:2 string 'en'" "$PLIST"
+          fi
           if [ "$PLIST" = "src-tauri/gen/apple/ShareExtension/Info.plist" ]; then
             continue
           fi
@@ -275,6 +288,18 @@ runs:
 
         APP_DIR=$(find src-tauri/gen/apple/DerivedData/Build/Products -name "*.app" | head -n 1)
         echo "Packaged iOS app bundle found at: $APP_DIR"
+        # Ensure zh-Hans.lproj and en.lproj directories exist inside the packaged .app (and ShareExtension .appex)
+        # so iOS UIKit/WKWebView activates native Simplified Chinese edit & file picker menus! (v0.51.0 Item #9)
+        mkdir -p "$APP_DIR/zh-Hans.lproj" "$APP_DIR/en.lproj"
+        printf '"CFBundleDisplayName" = "%s";\n' "${APP_NAME}" > "$APP_DIR/zh-Hans.lproj/InfoPlist.strings"
+        printf '"CFBundleDisplayName" = "%s";\n' "${APP_NAME}" > "$APP_DIR/en.lproj/InfoPlist.strings"
+        for APPEX in "$APP_DIR/PlugIns"/*.appex; do
+          if [ -d "$APPEX" ]; then
+            mkdir -p "$APPEX/zh-Hans.lproj" "$APPEX/en.lproj"
+            printf '"CFBundleDisplayName" = "%s";\n' "${APP_DISPLAY_NAME}" > "$APPEX/zh-Hans.lproj/InfoPlist.strings"
+            printf '"CFBundleDisplayName" = "%s";\n' "${APP_NAME}" > "$APPEX/en.lproj/InfoPlist.strings"
+          fi
+        done
         ls -la "$APP_DIR/PlugIns" || true
         VER=$(node -p "require('./package.json').version")
         mkdir -p ipa_stage/Payload

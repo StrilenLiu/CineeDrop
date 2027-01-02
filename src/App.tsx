@@ -135,10 +135,10 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.50.0" or "CineeDrop v0.50.0" & expose data-lang / data-flavor
+  // Keep OS window title strictly "CineeCatch v0.51.0" or "CineeDrop v0.51.0" & expose data-lang / data-flavor
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = IS_CINEEDROP ? "CineeDrop v0.50.0" : "CineeCatch v0.50.0";
+      document.title = IS_CINEEDROP ? "CineeDrop v0.51.0" : "CineeCatch v0.51.0";
       document.documentElement.dataset.lang = lang;
       document.documentElement.dataset.flavor = IS_CINEEDROP
         ? "cineedrop"
@@ -621,45 +621,44 @@ export const App: React.FC = () => {
         <div className="brand-block">{brandWordmarkEl}</div>
         <div
           className={`mobile-header-actions ${
-            IS_CINEEDROP && !platform.is_mobile
-              ? "cineedrop-desktop-header-pills"
-              : ""
+            IS_CINEEDROP ? "cineedrop-header-squares" : ""
           }`}
         >
           <button
             className={
-              IS_CINEEDROP && !platform.is_mobile
-                ? "btn btn-sm btn-outline btn-pill"
+              IS_CINEEDROP
+                ? "btn btn-sm btn-outline"
                 : "btn btn-sm btn-ghost"
             }
             title={t.nav.userGuide}
             onClick={() => setGuideOpen(true)}
           >
             <BookOpen size={14} />
-            {IS_CINEEDROP && !platform.is_mobile && (
-              <span>{t.nav.userGuide}</span>
-            )}
+            {IS_CINEEDROP && <span>{t.nav.userGuide}</span>}
           </button>
           <button
             className={
-              IS_CINEEDROP && !platform.is_mobile
-                ? "btn btn-sm btn-outline btn-pill"
+              IS_CINEEDROP
+                ? "btn btn-sm btn-outline"
                 : "btn btn-sm btn-ghost"
             }
             title={t.nav.changelog}
             onClick={() => setChangelogOpen(true)}
           >
             <History size={14} />
-            {IS_CINEEDROP && !platform.is_mobile && (
-              <span>{t.nav.changelog}</span>
-            )}
+            {IS_CINEEDROP && <span>{t.nav.changelog}</span>}
           </button>
           <button
-            className="btn btn-sm btn-outline btn-pill"
+            className={
+              IS_CINEEDROP
+                ? "btn btn-sm btn-outline"
+                : "btn btn-sm btn-outline btn-pill"
+            }
             title={t.nav.settings}
             onClick={() => setSettingsOpen(true)}
           >
-            <Settings size={14} /> <span>{t.nav.settings}</span>
+            <Settings size={14} />
+            <span>{t.nav.settings}</span>
           </button>
         </div>
       </header>
@@ -760,6 +759,7 @@ export const App: React.FC = () => {
           >
             <WhiteboardStudioView
               lang={lang}
+              isMobile={platform.is_mobile}
               isVisible={effectiveTab === "whiteboard"}
               defaultBoardBg={appSettings.default_board_bg || "dots"}
               exportPureBg={Boolean(appSettings.board_export_pure_bg)}

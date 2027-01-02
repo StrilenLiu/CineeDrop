@@ -348,9 +348,70 @@ fn win_html_format_available() -> bool {
     }
 }
 
+/// Helper to check whether an HTML clipboard snippet is purely a single copied image (`<img ...>`)
+/// from a browser / WeChat / QQ "Copy Image" action rather than rich prose text.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn is_image_only_clipboard_companion(text: &str, html_opt: Option<&str>) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    // Single URL / file path accompanying a copied browser or WeChat image
+    let single_line = !t.contains('\n');
+    let looks_like_url_or_path = single_line
+        && (t.starts_with("http://")
+            || t.starts_with("https://")
+            || t.starts_with("data:image/")
+            || t.starts_with("file://")
+            || t.ends_with(".png")
+            || t.ends_with(".jpg")
+            || t.ends_with(".jpeg")
+            || t.ends_with(".webp")
+            || t.ends_with(".gif")
+            || t.ends_with(".bmp"));
+    if looks_like_url_or_path {
+        return true;
+    }
+    if let Some(html) = html_opt {
+        let lower = html.to_ascii_lowercase();
+        if lower.contains("<img") {
+            // Strip tags & whitespace to see if there's any real non-image text besides alt/URL
+            let mut stripped = String::new();
+            let mut in_tag = false;
+            for ch in html.chars() {
+                match ch {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    _ if !in_tag => stripped.push(ch),
+                    _ => {}
+                }
+            }
+            if stripped.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn win_png_format_available() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+    }
+    static PNG_FMT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let fmt = *PNG_FMT.get_or_init(|| {
+        let name: Vec<u16> = "PNG\0".encode_utf16().collect();
+        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+    });
+    fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) != 0 }
+}
+
 /// Fast, non-intrusive multi-format clipboard detector:
-/// Checks File List -> Rich Text / HTML -> Plain Text -> Image/Screenshot.
-/// Never opens the clipboard when another app holds it, and avoids triggering delayed-rendering hangs.
+/// Checks File List -> Image/Screenshot (including browser/WeChat "Copy Image" that also sets URL/HTML!) -> Rich Text / HTML -> Plain Text.
+/// Never opens the clipboard when another app holds it, and avoids triggering delayed-rendering hangs. (v0.51.0 Item #14)
 pub fn detect_clipboard_change(
     app: &AppHandle,
     skip_if_matches: Option<&str>,
@@ -370,7 +431,9 @@ pub fn detect_clipboard_change(
             win_format_available(15), // CF_HDROP
             win_format_available(13), // CF_UNICODETEXT
             win_html_format_available(),
-            win_format_available(8) || win_format_available(17), // CF_DIB | CF_DIBV5
+            win_format_available(8)
+                || win_format_available(17)
+                || win_png_format_available(), // CF_DIB | CF_DIBV5 | PNG
         );
         #[cfg(not(target_os = "windows"))]
         let (has_hdrop, has_text, has_html, has_dib) = (true, true, true, true);
@@ -382,95 +445,89 @@ pub fn detect_clipboard_change(
         let mut cb = arboard::Clipboard::new().ok()?;
 
         // 1. Check copied files in Explorer / Finder / File Manager
+        // Note (v0.51.0 Item #14): Some apps (WeChat/QQ/Snipping) copy a single temp image file alongside CF_DIB;
+        // if ONLY real non-temp files were copied (no CF_DIB bitmap), treat as Files; if CF_DIB is ALSO present
+        // and the single file is an image, let image sync cleanly as a bitmap so Live Clipboard previews & pastes it as an image!
         if has_hdrop {
             if let Ok(paths) = cb.get().file_list() {
-                drop(cb);
                 let valid_files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
                 if !valid_files.is_empty() {
-                    let mut hasher = Sha256::new();
-                    let mut names = Vec::with_capacity(valid_files.len());
-                    let mut total_bytes = 0u64;
-                    for p in &valid_files {
-                        hasher.update(p.to_string_lossy().as_bytes());
-                        if let Ok(meta) = std::fs::metadata(p) {
-                            total_bytes += meta.len();
-                            hasher.update(meta.len().to_le_bytes());
-                        }
-                        if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                            names.push(n.to_string());
-                        }
-                    }
-                    let fp = format!("files:{}", hex::encode(hasher.finalize()));
-                    if skip_if_matches == Some(fp.as_str()) {
-                        return None;
-                    }
-                    return Some(DetectedClipboard::Files {
-                        paths: valid_files,
-                        names,
-                        total_bytes,
-                        fingerprint: fp,
-                    });
-                }
-                return None;
-            }
-        }
-
-        // 2. Check Rich Text (HTML) + Plain Text
-        if has_text {
-            if let Ok(text) = cb.get_text() {
-                if !text.trim().is_empty() {
-                    // Only query HTML if OS actually advertises HTML Format AND text is reasonable size
-                    // (prevents triggering heavy delayed rendering in Excel/Word/IDE!)
-                    if has_html && text.len() <= 128 * 1024 {
-                        if let Ok(html) = cb.get().html() {
-                            drop(cb);
-                            let trimmed_html = html.trim();
-                            if !trimmed_html.is_empty()
-                                && trimmed_html.contains('<')
-                                && trimmed_html != text.trim()
-                            {
-                                let mut h = Sha256::new();
-                                h.update(text.as_bytes());
-                                h.update(b"|html|");
-                                h.update(trimmed_html.as_bytes());
-                                let fp = format!("html:{}", hex::encode(h.finalize()));
-                                if skip_if_matches == Some(fp.as_str()) {
-                                    return None;
-                                }
-                                return Some(DetectedClipboard::RichText {
-                                    text,
-                                    html,
-                                    fingerprint: fp,
-                                });
+                    let single_image_with_bitmap = has_dib
+                        && valid_files.len() == 1
+                        && valid_files[0]
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| {
+                                matches!(
+                                    e.to_ascii_lowercase().as_str(),
+                                    "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif"
+                                )
+                            })
+                            .unwrap_or(false)
+                        && valid_files[0]
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains("temp");
+                    if !single_image_with_bitmap {
+                        drop(cb);
+                        let mut hasher = Sha256::new();
+                        let mut names = Vec::with_capacity(valid_files.len());
+                        let mut total_bytes = 0u64;
+                        for p in &valid_files {
+                            hasher.update(p.to_string_lossy().as_bytes());
+                            if let Ok(meta) = std::fs::metadata(p) {
+                                total_bytes += meta.len();
+                                hasher.update(meta.len().to_le_bytes());
                             }
-                            let fp = format!("text:{}", sha256_hex(text.as_bytes()));
-                            if skip_if_matches == Some(fp.as_str()) {
-                                return None;
+                            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                                names.push(n.to_string());
                             }
-                            return Some(DetectedClipboard::Text {
-                                text,
-                                fingerprint: fp,
-                            });
                         }
+                        let fp = format!("files:{}", hex::encode(hasher.finalize()));
+                        if skip_if_matches == Some(fp.as_str()) {
+                            return None;
+                        }
+                        return Some(DetectedClipboard::Files {
+                            paths: valid_files,
+                            names,
+                            total_bytes,
+                            fingerprint: fp,
+                        });
                     }
-
-                    drop(cb);
-                    let fp = format!("text:{}", sha256_hex(text.as_bytes()));
-                    if skip_if_matches == Some(fp.as_str()) {
-                        return None;
-                    }
-                    return Some(DetectedClipboard::Text {
-                        text,
-                        fingerprint: fp,
-                    });
                 }
             }
         }
 
-        // 3. Check Bitmap Image / Screenshot (only when neither files nor text are present)
-        if has_dib {
-            if let Ok(img_data) = cb.get_image() {
-                drop(cb);
+        // 2. Peek Text / HTML if advertised
+        let text_opt = if has_text {
+            cb.get_text().ok().filter(|t| !t.trim().is_empty())
+        } else {
+            None
+        };
+        let html_opt = if has_html && text_opt.as_ref().map(|t| t.len() <= 128 * 1024).unwrap_or(true) {
+            cb.get().html().ok().filter(|h| !h.trim().is_empty())
+        } else {
+            None
+        };
+
+        // 3. v0.51.0 Item #14: Prioritize Bitmap Image whenever an image is on the clipboard AND
+        // either there is NO text, OR the companion text/HTML is just a browser/WeChat `<img src=...>` / URL!
+        let prefer_image = has_dib
+            && match text_opt.as_deref() {
+                None => true,
+                Some(txt) => is_image_only_clipboard_companion(txt, html_opt.as_deref()),
+            };
+
+        let img_opt = if prefer_image {
+            cb.get_image().ok()
+        } else {
+            None
+        };
+
+        drop(cb);
+
+        if prefer_image {
+            if let Some(img_data) = img_opt {
                 let w = img_data.width as u32;
                 let h = img_data.height as u32;
                 if w > 0 && h > 0 && !img_data.bytes.is_empty() {
@@ -494,6 +551,42 @@ pub fn detect_clipboard_change(
                     });
                 }
             }
+            if text_opt.is_none() {
+                return None;
+            }
+        }
+
+        // 4. Rich Text (HTML) + Plain Text
+        if let Some(text) = text_opt {
+            if let Some(html) = html_opt {
+                let trimmed_html = html.trim();
+                if !trimmed_html.is_empty()
+                    && trimmed_html.contains('<')
+                    && trimmed_html != text.trim()
+                {
+                    let mut h = Sha256::new();
+                    h.update(text.as_bytes());
+                    h.update(b"|html|");
+                    h.update(trimmed_html.as_bytes());
+                    let fp = format!("html:{}", hex::encode(h.finalize()));
+                    if skip_if_matches == Some(fp.as_str()) {
+                        return None;
+                    }
+                    return Some(DetectedClipboard::RichText {
+                        text,
+                        html,
+                        fingerprint: fp,
+                    });
+                }
+            }
+            let fp = format!("text:{}", sha256_hex(text.as_bytes()));
+            if skip_if_matches == Some(fp.as_str()) {
+                return None;
+            }
+            return Some(DetectedClipboard::Text {
+                text,
+                fingerprint: fp,
+            });
         }
 
         None
@@ -503,19 +596,8 @@ pub fn detect_clipboard_change(
     {
         use tauri_plugin_clipboard_manager::ClipboardExt;
 
-        if let Ok(text) = app.clipboard().read_text() {
-            if !text.trim().is_empty() {
-                let fp = format!("text:{}", sha256_hex(text.as_bytes()));
-                if skip_if_matches == Some(fp.as_str()) {
-                    return None;
-                }
-                return Some(DetectedClipboard::Text {
-                    text,
-                    fingerprint: fp,
-                });
-            }
-        }
-
+        // v0.51.0 Item #14: On iOS & Android, check Image FIRST (including native UIPasteboard.image fallback on iOS!)
+        // because copying an image from Photos / Safari / WeChat often sets BOTH an image AND its URL string!
         if let Ok(img) = app.clipboard().read_image() {
             let w = img.width();
             let h = img.height();
@@ -537,6 +619,70 @@ pub fn detect_clipboard_change(
                     width: w,
                     height: h,
                     size_bytes,
+                    fingerprint: fp,
+                });
+            }
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use objc2::runtime::AnyObject;
+            use objc2::{class, msg_send};
+            extern "C" {
+                fn UIImagePNGRepresentation(image: *mut AnyObject) -> *mut AnyObject;
+            }
+            let ios_png: Option<Vec<u8>> = unsafe {
+                let pb: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
+                if !pb.is_null() {
+                    let ui_img: *mut AnyObject = msg_send![pb, image];
+                    if !ui_img.is_null() {
+                        let ns_data = UIImagePNGRepresentation(ui_img);
+                        if !ns_data.is_null() {
+                            let len: usize = msg_send![ns_data, length];
+                            let ptr: *const u8 = msg_send![ns_data, bytes];
+                            if len > 0 && !ptr.is_null() {
+                                Some(std::slice::from_raw_parts(ptr, len).to_vec())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(png_bytes) = ios_png {
+                let fp = format!("img_png:{}", sha256_hex(&png_bytes));
+                if skip_if_matches == Some(fp.as_str()) {
+                    return None;
+                }
+                let (w, h) = image::load_from_memory(&png_bytes)
+                    .map(|d| (d.width(), d.height()))
+                    .unwrap_or((0, 0));
+                let size_bytes = png_bytes.len() as u64;
+                let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
+                return Some(DetectedClipboard::Image {
+                    image_base64: data_url,
+                    width: w,
+                    height: h,
+                    size_bytes,
+                    fingerprint: fp,
+                });
+            }
+        }
+
+        if let Ok(text) = app.clipboard().read_text() {
+            if !text.trim().is_empty() {
+                let fp = format!("text:{}", sha256_hex(text.as_bytes()));
+                if skip_if_matches == Some(fp.as_str()) {
+                    return None;
+                }
+                return Some(DetectedClipboard::Text {
+                    text,
                     fingerprint: fp,
                 });
             }

@@ -1491,6 +1491,52 @@ impl P2pState {
         };
         crate::storage::save_transfer_history_disk(&self.app_handle, snapshot);
         let _ = self.app_handle.emit("p2p://transfer", &record);
+
+        // v0.51.0 Item #15: Also emit OS system notifications for non-file (text / image) transfers whenever enabled!
+        if record.direction == "incoming" || record.direction == "outgoing" {
+            let cfg_now = self.settings_state.get();
+            if cfg_now.enable_system_notifications {
+                let is_en = cfg_now.language.eq_ignore_ascii_case("en");
+                let (_, brand_zh, brand_en) = current_app_notify_identity();
+                let is_img = record.kind == "image";
+                let title = if is_en {
+                    match (record.direction.as_str(), is_img) {
+                        ("incoming", true) => format!("{} · Image Received", brand_en),
+                        ("incoming", false) => format!("{} · Message Received", brand_en),
+                        (_, true) => format!("{} · Image Sent", brand_en),
+                        (_, false) => format!("{} · Message Sent", brand_en),
+                    }
+                } else {
+                    match (record.direction.as_str(), is_img) {
+                        ("incoming", true) => format!("{} · 图像接收完成", brand_zh),
+                        ("incoming", false) => format!("{} · 文本接收完成", brand_zh),
+                        (_, true) => format!("{} · 图像发送完成", brand_zh),
+                        (_, false) => format!("{} · 文本发送完成", brand_zh),
+                    }
+                };
+                let snippet: String = if is_img {
+                    if is_en {
+                        "Image".to_string()
+                    } else {
+                        "图像内容".to_string()
+                    }
+                } else {
+                    record.summary.chars().take(60).collect()
+                };
+                let body = if is_en {
+                    if record.direction == "incoming" {
+                        format!("Received from {}: {}", record.peer_name, snippet)
+                    } else {
+                        format!("Sent to {}: {}", record.peer_name, snippet)
+                    }
+                } else if record.direction == "incoming" {
+                    format!("已收到来自「{}」：{}", record.peer_name, snippet)
+                } else {
+                    format!("已发送至「{}」：{}", record.peer_name, snippet)
+                };
+                enqueue_system_notification(title, body);
+            }
+        }
     }
 }
 
@@ -3872,6 +3918,32 @@ pub fn maybe_save_to_mobile_photo_library(
     saved_path: &Path,
     is_photos_target: bool,
 ) {
+    #[cfg(target_os = "android")]
+    {
+        // v0.51.0 Item #10: On Android 10–16 Scoped Storage, export photos/videos into MediaStore.Images/Video
+        // (visible in Gallery immediately!) AND export any file that landed inside private `/Android/data/`
+        // into public `MediaStore.Downloads` (`Download/CineeCatch` or `Download/CineeDrop`) so users can
+        // ALWAYS find every received file in both System Gallery and System Files with ZERO permission prompts!
+        let path_str = saved_path.to_string_lossy().to_string();
+        let in_private_sandbox = path_str.contains("/Android/data/");
+        if is_photos_target || in_private_sandbox {
+            let ah = app_handle.clone();
+            let kind = if is_photos_target { "photo" } else { "download" };
+            tauri::async_runtime::spawn(async move {
+                let _ = android_bridge_post(
+                    &ah,
+                    "/export-mediastore",
+                    serde_json::json!({
+                        "path": path_str,
+                        "kind": kind
+                    }),
+                )
+                .await;
+            });
+        }
+        return;
+    }
+
     if !is_photos_target {
         return;
     }
@@ -3963,6 +4035,170 @@ pub fn maybe_save_to_mobile_photo_library(
     }
     #[cfg(not(target_os = "ios"))]
     let _ = (app_handle, saved_path);
+}
+
+#[cfg(target_os = "android")]
+async fn android_bridge_post(
+    app_handle: &AppHandle,
+    endpoint: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let cache_dir = app_handle
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("无法获取 Android 缓存目录: {}", e))?;
+    let info_path = cache_dir.join("cinee_android_bridge.json");
+    let raw = tokio::fs::read_to_string(&info_path)
+        .await
+        .map_err(|_| "Android 原生桥接服务尚未就绪，请稍候重试".to_string())?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析桥接配置失败: {}", e))?;
+    let port = v
+        .get("port")
+        .and_then(|x| x.as_u64())
+        .ok_or_else(|| "缺少桥接端口".to_string())?;
+    let token = v
+        .get("token")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(format!("http://127.0.0.1:{}{}", port, endpoint))
+        .header("X-Bridge-Token", token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("调用 Android 原生服务失败: {}", e))?;
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(if body_text.trim().is_empty() {
+            format!("Android 操作失败 ({})", status)
+        } else {
+            body_text
+        });
+    }
+    Ok(serde_json::from_str(&body_text).unwrap_or_else(|_| serde_json::json!({ "ok": true })))
+}
+
+#[cfg(target_os = "android")]
+fn android_bridge_post_sync(
+    app_handle: &AppHandle,
+    endpoint: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let ah = app_handle.clone();
+    let ep = endpoint.to_string();
+    std::thread::spawn(move || tauri::async_runtime::block_on(android_bridge_post(&ah, &ep, payload)))
+        .join()
+        .map_err(|_| "Android 原生桥接线程异常".to_string())?
+}
+
+/// Save a data URL image directly into the device Photo Library / System Album (v0.51.0 Item #18):
+/// - iOS: UIKit `UIImageWriteToSavedPhotosAlbum` (memory-backed `NSData` -> zero temp-file race!)
+/// - Android: `MediaStore.Images` (`Pictures/CineeCatch` or `Pictures/CineeDrop`, visible in Gallery immediately!)
+/// - Desktop: User's Pictures folder
+#[tauri::command]
+pub async fn save_image_to_photo_library(
+    app_handle: AppHandle,
+    image_base64: String,
+) -> Result<String, String> {
+    let raw_bytes = decode_base64_bytes_clean(&image_base64)?;
+    let fname = format!(
+        "{}_Board_{}.png",
+        crate::app_brand_name(),
+        Local::now().format("%Y%m%d_%H%M%S")
+    );
+
+    #[cfg(target_os = "ios")]
+    {
+        let _ = fname;
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let win = app_handle
+            .get_webview_window("main")
+            .ok_or_else(|| "无法访问主窗口".to_string())?;
+        win.run_on_main_thread(move || {
+            use objc2::runtime::AnyObject;
+            use objc2::{class, msg_send};
+
+            extern "C" {
+                fn UIImageWriteToSavedPhotosAlbum(
+                    image: *mut AnyObject,
+                    completion_target: *mut AnyObject,
+                    completion_selector: *const std::ffi::c_void,
+                    context_info: *mut std::ffi::c_void,
+                );
+            }
+            unsafe {
+                let res = (|| -> Result<(), String> {
+                    let ns_data: *mut AnyObject = msg_send![
+                        class!(NSData),
+                        dataWithBytes: raw_bytes.as_ptr() as *const std::ffi::c_void,
+                        length: raw_bytes.len()
+                    ];
+                    if ns_data.is_null() {
+                        return Err("创建图像数据失败".to_string());
+                    }
+                    let ui_img: *mut AnyObject =
+                        msg_send![class!(UIImage), imageWithData: ns_data];
+                    if ui_img.is_null() {
+                        return Err("解码图像失败".to_string());
+                    }
+                    UIImageWriteToSavedPhotosAlbum(
+                        ui_img,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    );
+                    Ok(())
+                })();
+                let _ = tx.send(res);
+            }
+        })
+        .map_err(|e| format!("保存至 iOS 相册失败: {}", e))?;
+        rx.await
+            .map_err(|_| "保存至 iOS 相册被中断".to_string())??;
+        return Ok("系统相册".to_string());
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let tmp_dir = app_handle
+            .path()
+            .app_cache_dir()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+        let tmp_path = tmp_dir.join(&fname);
+        tokio::fs::write(&tmp_path, &raw_bytes)
+            .await
+            .map_err(|e| format!("写入临时图片失败: {}", e))?;
+        let res = android_bridge_post(
+            &app_handle,
+            "/export-mediastore",
+            serde_json::json!({
+                "path": tmp_path.to_string_lossy().to_string(),
+                "kind": "photo"
+            }),
+        )
+        .await;
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        res?;
+        return Ok("系统相册".to_string());
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let pics = resolve_os_photos_dir(&app_handle);
+        let dest = unique_dest_path(&pics, &fname);
+        tokio::fs::write(&dest, &raw_bytes)
+            .await
+            .map_err(|e| format!("保存至图片目录失败: {}", e))?;
+        Ok(clean_display_path(&dest))
+    }
 }
 
 pub fn resolve_os_downloads_dir(app_handle: &AppHandle) -> PathBuf {
@@ -4423,7 +4659,7 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Win32::UI::Shell::{
         ExtractIconW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER,
-        NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, LoadIconW, HWND_MESSAGE, IDI_APPLICATION, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -4446,11 +4682,12 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
     }
     let (aumid, brand_zh, _) = current_app_notify_identity();
     let _ = ensure_windows_toast_aumid();
-    let uid: u32 = if aumid.contains("cineedrop") {
+    let mut uid: u32 = if aumid.contains("cineedrop") {
         0xC1ED
     } else {
         0xC1EE
     };
+    let mut active_uid: u32 = uid;
 
     // Single reusable hidden message window + exe icon so Windows 10 & Windows 11 BOTH display
     // native Action Center notification banners reliably without WinRT unpackaged-AUMID silent drops!
@@ -4511,7 +4748,7 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
                             let del_nid = NOTIFYICONDATAW {
                                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                                 hWnd: hwnd,
-                                uID: uid,
+                                uID: active_uid,
                                 ..Default::default()
                             };
                             let _ = Shell_NotifyIconW(NIM_DELETE, &del_nid);
@@ -4533,11 +4770,30 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
             continue;
         }
 
+        // v0.51.0 Item #15: Windows 10/11 silently coalesces/swallows consecutive `NIM_MODIFY` balloons
+        // on the same `uID` within 6s! Cleanly delete the previous icon & add a fresh `uID` every time so
+        // EVERY single send/receive completion reliably triggers a fresh Action Center banner!
+        if icon_added {
+            unsafe {
+                let del_nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: active_uid,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &del_nid);
+            }
+            icon_added = false;
+            uid = uid.wrapping_add(1);
+            std::thread::sleep(Duration::from_millis(90));
+        }
+        active_uid = uid;
+
         unsafe {
             let mut nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
-                uID: uid,
+                uID: active_uid,
                 uFlags: NIF_ICON | NIF_TIP | NIF_INFO,
                 hIcon: icon,
                 hBalloonIcon: icon,
@@ -4547,16 +4803,12 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
             copy_utf16_fixed(brand_zh, &mut nid.szTip);
             copy_utf16_fixed(&title, &mut nid.szInfoTitle);
             copy_utf16_fixed(&body, &mut nid.szInfo);
-            let op = if icon_added { NIM_MODIFY } else { NIM_ADD };
-            let ok = Shell_NotifyIconW(op, &nid).as_bool();
+            let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
             if ok {
                 icon_added = true;
-            } else if icon_added {
-                // Explorer restarted -> re-add icon cleanly
-                icon_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
             }
         }
-        std::thread::sleep(Duration::from_millis(260));
+        std::thread::sleep(Duration::from_millis(240));
     }
 
     if icon_added && !hwnd.0.is_null() {
@@ -4564,7 +4816,7 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
             let del_nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
-                uID: uid,
+                uID: active_uid,
                 ..Default::default()
             };
             let _ = Shell_NotifyIconW(NIM_DELETE, &del_nid);
@@ -4576,51 +4828,54 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
 fn dispatch_os_notification(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {
-        use objc2::runtime::AnyObject;
-        use objc2::{class, msg_send};
-        use std::ffi::CString;
-
-        let delivered = unsafe {
-            let center: *mut AnyObject =
-                msg_send![class!(NSUserNotificationCenter), defaultUserNotificationCenter];
-            if !center.is_null() {
-                let note: *mut AnyObject = msg_send![class!(NSUserNotification), new];
-                if !note.is_null() {
-                    if let (Ok(ct), Ok(cb)) = (CString::new(title), CString::new(body)) {
-                        let ns_title: *mut AnyObject =
-                            msg_send![class!(NSString), stringWithUTF8String: ct.as_ptr()];
-                        let ns_body: *mut AnyObject =
-                            msg_send![class!(NSString), stringWithUTF8String: cb.as_ptr()];
-                        let _: () = msg_send![note, setTitle: ns_title];
-                        let _: () = msg_send![note, setInformativeText: ns_body];
-                        let _: () = msg_send![center, deliverNotification: note];
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
+        // v0.51.0 Item #15: Use `osascript display notification` as primary on macOS (deprecated
+        // `NSUserNotificationCenter` is silently dropped on macOS 15-27 even when returning normally!).
+        let esc = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\r', " ")
+                .replace('\n', " ")
         };
-        if !delivered {
-            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-            let script = format!(
-                "display notification \"{}\" with title \"{}\"",
-                esc(body),
-                esc(title)
-            );
-            let _ = std::process::Command::new("osascript")
-                .args(["-e", &script])
-                .output();
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            esc(body),
+            esc(title)
+        );
+        let ok = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            use objc2::runtime::AnyObject;
+            use objc2::{class, msg_send};
+            use std::ffi::CString;
+
+            unsafe {
+                let center: *mut AnyObject =
+                    msg_send![class!(NSUserNotificationCenter), defaultUserNotificationCenter];
+                if !center.is_null() {
+                    let note: *mut AnyObject = msg_send![class!(NSUserNotification), new];
+                    if !note.is_null() {
+                        if let (Ok(ct), Ok(cb)) = (CString::new(title), CString::new(body)) {
+                            let ns_title: *mut AnyObject =
+                                msg_send![class!(NSString), stringWithUTF8String: ct.as_ptr()];
+                            let ns_body: *mut AnyObject =
+                                msg_send![class!(NSString), stringWithUTF8String: cb.as_ptr()];
+                            let _: () = msg_send![note, setTitle: ns_title];
+                            let _: () = msg_send![note, setInformativeText: ns_body];
+                            let _: () = msg_send![center, deliverNotification: note];
+                        }
+                    }
+                }
+            }
         }
     }
     #[cfg(target_os = "linux")]
     {
+        let (_, _, brand_en) = current_app_notify_identity();
         let _ = std::process::Command::new("notify-send")
-            .args(["-a", "CineeCatch", title, body])
+            .args(["-a", brand_en, title, body])
             .output();
     }
 }
@@ -5682,11 +5937,14 @@ pub async fn dispatch_detected_clipboard(
     pin_override: Option<String>,
 ) -> Result<usize, String> {
     let mut sent_count = 0usize;
+    let mut last_err: Option<String> = None;
 
+    // v0.51.0 Item #14: Resilient per-peer delivery! Never abort on a single unreachable LAN peer
+    // so copied images, text, and files always reach ALL remaining LAN & CloudRoom targets!
     match detected {
         DetectedClipboard::Text { text, .. } => {
             for peer in lan_targets {
-                send_clipboard_to_peer_inner(
+                match send_clipboard_to_peer_inner(
                     state,
                     &peer.ip,
                     peer.http_port,
@@ -5698,13 +5956,19 @@ pub async fn dispatch_detected_clipboard(
                     pin_override.clone(),
                     is_auto_sync,
                 )
-                .await?;
-                sent_count += 1;
+                .await
+                {
+                    Ok(()) => sent_count += 1,
+                    Err(e) => {
+                        crate::logger::log_warn("clipboard", format!("LAN 文本同步至 {} 失败: {}", peer.device_name, e));
+                        last_err = Some(e);
+                    }
+                }
             }
             if cloud_state.is_connected() {
                 if let Some(cids) = cloud_target_ids {
                     for cid in cids {
-                        cloud_state
+                        match cloud_state
                             .send_clipboard_unified(
                                 "text",
                                 Some(text.clone()),
@@ -5714,8 +5978,14 @@ pub async fn dispatch_detected_clipboard(
                                 "跨网设备".to_string(),
                                 is_auto_sync,
                             )
-                            .await?;
-                        sent_count += 1;
+                            .await
+                        {
+                            Ok(()) => sent_count += 1,
+                            Err(e) => {
+                                crate::logger::log_warn("clipboard", format!("跨网文本同步至 {} 失败: {}", cid, e));
+                                last_err = Some(e);
+                            }
+                        }
                     }
                 }
             }
@@ -5723,7 +5993,7 @@ pub async fn dispatch_detected_clipboard(
 
         DetectedClipboard::RichText { text, html, .. } => {
             for peer in lan_targets {
-                send_clipboard_to_peer_inner(
+                match send_clipboard_to_peer_inner(
                     state,
                     &peer.ip,
                     peer.http_port,
@@ -5735,13 +6005,19 @@ pub async fn dispatch_detected_clipboard(
                     pin_override.clone(),
                     is_auto_sync,
                 )
-                .await?;
-                sent_count += 1;
+                .await
+                {
+                    Ok(()) => sent_count += 1,
+                    Err(e) => {
+                        crate::logger::log_warn("clipboard", format!("LAN 富文本同步至 {} 失败: {}", peer.device_name, e));
+                        last_err = Some(e);
+                    }
+                }
             }
             if cloud_state.is_connected() {
                 if let Some(cids) = cloud_target_ids {
                     for cid in cids {
-                        cloud_state
+                        match cloud_state
                             .send_clipboard_unified(
                                 "html",
                                 Some(text.clone()),
@@ -5751,16 +6027,43 @@ pub async fn dispatch_detected_clipboard(
                                 "跨网设备".to_string(),
                                 is_auto_sync,
                             )
-                            .await?;
-                        sent_count += 1;
+                            .await
+                        {
+                            Ok(()) => sent_count += 1,
+                            Err(e) => {
+                                crate::logger::log_warn("clipboard", format!("跨网富文本同步至 {} 失败: {}", cid, e));
+                                last_err = Some(e);
+                            }
+                        }
                     }
                 }
             }
         }
 
-        DetectedClipboard::Image { image_base64, .. } => {
+        DetectedClipboard::Image {
+            image_base64,
+            size_bytes,
+            ..
+        } => {
+            crate::logger::log_info(
+                "clipboard",
+                crate::logger::bi(
+                    format!(
+                        "检测到剪贴板图像（{:.1} KB），正在同步至 {} 台局域网设备 + {} 台跨网设备",
+                        *size_bytes as f64 / 1024.0,
+                        lan_targets.len(),
+                        cloud_target_ids.map(|c| c.len()).unwrap_or(0)
+                    ),
+                    format!(
+                        "Detected clipboard image ({:.1} KB), syncing to {} LAN + {} Cloud peer(s)",
+                        *size_bytes as f64 / 1024.0,
+                        lan_targets.len(),
+                        cloud_target_ids.map(|c| c.len()).unwrap_or(0)
+                    ),
+                ),
+            );
             for peer in lan_targets {
-                send_clipboard_to_peer_inner(
+                match send_clipboard_to_peer_inner(
                     state,
                     &peer.ip,
                     peer.http_port,
@@ -5772,13 +6075,19 @@ pub async fn dispatch_detected_clipboard(
                     pin_override.clone(),
                     is_auto_sync,
                 )
-                .await?;
-                sent_count += 1;
+                .await
+                {
+                    Ok(()) => sent_count += 1,
+                    Err(e) => {
+                        crate::logger::log_warn("clipboard", format!("LAN 图像同步至 {} 失败: {}", peer.device_name, e));
+                        last_err = Some(e);
+                    }
+                }
             }
             if cloud_state.is_connected() {
                 if let Some(cids) = cloud_target_ids {
                     for cid in cids {
-                        cloud_state
+                        match cloud_state
                             .send_clipboard_unified(
                                 "image",
                                 None,
@@ -5788,8 +6097,14 @@ pub async fn dispatch_detected_clipboard(
                                 "跨网设备".to_string(),
                                 is_auto_sync,
                             )
-                            .await?;
-                        sent_count += 1;
+                            .await
+                        {
+                            Ok(()) => sent_count += 1,
+                            Err(e) => {
+                                crate::logger::log_warn("clipboard", format!("跨网图像同步至 {} 失败: {}", cid, e));
+                                last_err = Some(e);
+                            }
+                        }
                     }
                 }
             }
@@ -5809,7 +6124,7 @@ pub async fn dispatch_detected_clipboard(
             for fp in paths {
                 let fp_str = fp.to_string_lossy().to_string();
                 for peer in lan_targets {
-                    send_file_to_peer_inner(
+                    match send_file_to_peer_inner(
                         state,
                         &peer.ip,
                         peer.http_port,
@@ -5820,13 +6135,19 @@ pub async fn dispatch_detected_clipboard(
                         batch_id.clone(),
                         None,
                     )
-                    .await?;
-                    sent_count += 1;
+                    .await
+                    {
+                        Ok(()) => sent_count += 1,
+                        Err(e) => {
+                            crate::logger::log_warn("clipboard", format!("LAN 文件同步至 {} 失败: {}", peer.device_name, e));
+                            last_err = Some(e);
+                        }
+                    }
                 }
                 if cloud_state.is_connected() {
                     if let Some(cids) = cloud_target_ids {
                         for cid in cids {
-                            cloud_state
+                            match cloud_state
                                 .send_file_internal(
                                     fp_str.clone(),
                                     Some(cid.clone()),
@@ -5835,8 +6156,14 @@ pub async fn dispatch_detected_clipboard(
                                     batch_id.clone(),
                                     None,
                                 )
-                                .await?;
-                            sent_count += 1;
+                                .await
+                            {
+                                Ok(()) => sent_count += 1,
+                                Err(e) => {
+                                    crate::logger::log_warn("clipboard", format!("跨网文件同步至 {} 失败: {}", cid, e));
+                                    last_err = Some(e);
+                                }
+                            }
                         }
                     }
                 }
@@ -5844,6 +6171,11 @@ pub async fn dispatch_detected_clipboard(
         }
     }
 
+    if sent_count == 0 {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
     Ok(sent_count)
 }
 
@@ -8301,8 +8633,12 @@ pub fn open_received_file(window: tauri::WebviewWindow, file_path: String) -> Re
 
     #[cfg(target_os = "android")]
     {
-        let _ = (window, clean_abs);
-        Err("请在系统文件管理器 -> CineeCatch 目录中打开".to_string())
+        android_bridge_post_sync(
+            window.app_handle(),
+            "/open-file",
+            serde_json::json!({ "path": clean_abs }),
+        )?;
+        Ok(())
     }
 }
 
@@ -8311,10 +8647,213 @@ pub fn open_multiple_files(
     window: tauri::WebviewWindow,
     file_paths: Vec<String>,
 ) -> Result<(), String> {
-    for fp in file_paths {
-        let _ = open_received_file(window.clone(), fp);
+    if file_paths.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    if file_paths.len() == 1 {
+        return open_received_file(window, file_paths.into_iter().next().unwrap());
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        // v0.51.0 Item #11: NEVER loop `open_received_file` on iOS (presenting 2+ simultaneous sheets collides
+        // and silently fails in UIKit!). Resolve all paths and present ONE unified UIActivityViewController with all URLs!
+        use objc2::encode::Encode;
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{class, msg_send};
+        use std::ffi::CString;
+
+        let mut resolved_paths: Vec<String> = Vec::new();
+        for fp in file_paths {
+            let p = resolve_ios_actual_existing_file(window.app_handle(), &fp);
+            if p.exists() {
+                let s = clean_display_path(&p);
+                if !resolved_paths.contains(&s) {
+                    resolved_paths.push(s);
+                }
+            }
+        }
+        if resolved_paths.is_empty() {
+            return Err("所选文件不存在或已被移动".to_string());
+        }
+        if resolved_paths.len() == 1 {
+            return open_received_file(window, resolved_paths.remove(0));
+        }
+
+        window
+            .run_on_main_thread(move || unsafe {
+                let items: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+                if items.is_null() {
+                    return;
+                }
+                for p in &resolved_paths {
+                    if let Ok(cstr) = CString::new(p.as_str()) {
+                        let ns_path: *mut AnyObject =
+                            msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()];
+                        if !ns_path.is_null() {
+                            let ns_url: *mut AnyObject =
+                                msg_send![class!(NSURL), fileURLWithPath: ns_path];
+                            if !ns_url.is_null() {
+                                let _: () = msg_send![items, addObject: ns_url];
+                            }
+                        }
+                    }
+                }
+                let count_items: usize = msg_send![items, count];
+                if count_items == 0 {
+                    return;
+                }
+
+                let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+                let mut root_vc: *mut AnyObject = std::ptr::null_mut();
+                let scenes: *mut AnyObject = msg_send![app, connectedScenes];
+                if !scenes.is_null() {
+                    let all_scenes: *mut AnyObject = msg_send![scenes, allObjects];
+                    let count: usize = msg_send![all_scenes, count];
+                    for i in 0..count {
+                        let scene: *mut AnyObject = msg_send![all_scenes, objectAtIndex: i];
+                        let is_win_scene: Bool =
+                            msg_send![scene, isKindOfClass: class!(UIWindowScene)];
+                        if is_win_scene.as_bool() {
+                            let wins: *mut AnyObject = msg_send![scene, windows];
+                            let wcount: usize = msg_send![wins, count];
+                            for j in 0..wcount {
+                                let w: *mut AnyObject = msg_send![wins, objectAtIndex: j];
+                                let is_key: Bool = msg_send![w, isKeyWindow];
+                                if is_key.as_bool() {
+                                    root_vc = msg_send![w, rootViewController];
+                                    break;
+                                }
+                            }
+                            if root_vc.is_null() && wcount > 0 {
+                                let w: *mut AnyObject = msg_send![wins, objectAtIndex: 0usize];
+                                root_vc = msg_send![w, rootViewController];
+                            }
+                        }
+                        if !root_vc.is_null() {
+                            break;
+                        }
+                    }
+                }
+                if root_vc.is_null() {
+                    let key_win: *mut AnyObject = msg_send![app, keyWindow];
+                    if !key_win.is_null() {
+                        root_vc = msg_send![key_win, rootViewController];
+                    }
+                }
+                if root_vc.is_null() {
+                    return;
+                }
+                let mut top_vc = root_vc;
+                for _ in 0..8 {
+                    let presented: *mut AnyObject = msg_send![top_vc, presentedViewController];
+                    if presented.is_null() {
+                        break;
+                    }
+                    top_vc = presented;
+                }
+
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct CGPoint {
+                    x: f64,
+                    y: f64,
+                }
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct CGSize {
+                    width: f64,
+                    height: f64,
+                }
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct CGRect {
+                    origin: CGPoint,
+                    size: CGSize,
+                }
+                unsafe impl objc2::encode::Encode for CGPoint {
+                    const ENCODING: objc2::encode::Encoding =
+                        objc2::encode::Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+                }
+                unsafe impl objc2::encode::Encode for CGSize {
+                    const ENCODING: objc2::encode::Encoding =
+                        objc2::encode::Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+                }
+                unsafe impl objc2::encode::Encode for CGRect {
+                    const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
+                        "CGRect",
+                        &[CGPoint::ENCODING, CGSize::ENCODING],
+                    );
+                }
+
+                let view: *mut AnyObject = msg_send![top_vc, view];
+                let bounds: CGRect = if !view.is_null() {
+                    msg_send![view, bounds]
+                } else {
+                    CGRect {
+                        origin: CGPoint { x: 0.0, y: 0.0 },
+                        size: CGSize { width: 320.0, height: 480.0 },
+                    }
+                };
+                let anchor = CGRect {
+                    origin: CGPoint {
+                        x: bounds.size.width * 0.5,
+                        y: bounds.size.height * 0.5,
+                    },
+                    size: CGSize { width: 1.0, height: 1.0 },
+                };
+
+                let vc_alloc: *mut AnyObject =
+                    msg_send![class!(UIActivityViewController), alloc];
+                let activity_vc: *mut AnyObject = msg_send![
+                    vc_alloc,
+                    initWithActivityItems: items,
+                    applicationActivities: std::ptr::null_mut::<AnyObject>()
+                ];
+                if activity_vc.is_null() {
+                    return;
+                }
+                let popover: *mut AnyObject =
+                    msg_send![activity_vc, popoverPresentationController];
+                if !popover.is_null() && !view.is_null() {
+                    let _: () = msg_send![popover, setSourceView: view];
+                    let _: () = msg_send![popover, setSourceRect: anchor];
+                }
+                let _: () = msg_send![
+                    top_vc,
+                    presentViewController: activity_vc,
+                    animated: Bool::YES,
+                    completion: std::ptr::null_mut::<AnyObject>()
+                ];
+            })
+            .map_err(|e| format!("无法打开 iOS 多文件选择器: {}", e))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let existing: Vec<String> = file_paths
+            .into_iter()
+            .filter(|p| PathBuf::from(p).exists())
+            .collect();
+        if existing.is_empty() {
+            return Err("所选文件不存在或已被移动".to_string());
+        }
+        android_bridge_post_sync(
+            window.app_handle(),
+            "/open-files",
+            serde_json::json!({ "paths": existing }),
+        )?;
+        return Ok(());
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        for fp in file_paths {
+            let _ = open_received_file(window.clone(), fp);
+        }
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -8387,6 +8926,15 @@ pub fn open_file_folder(window: tauri::WebviewWindow, file_path: String) -> Resu
                             .map_err(|e| format!("打开目录失败: {}", e))?;
                         return Ok(());
                     }
+                    #[cfg(target_os = "android")]
+                    {
+                        android_bridge_post_sync(
+                            window.app_handle(),
+                            "/open-folder",
+                            serde_json::json!({ "path": clean_dir }),
+                        )?;
+                        return Ok(());
+                    }
                 }
             }
             return Err("文件及所在目录不存在或已被移动".to_string());
@@ -8451,8 +8999,12 @@ pub fn open_file_folder(window: tauri::WebviewWindow, file_path: String) -> Resu
 
         #[cfg(target_os = "android")]
         {
-            let _ = (window, clean_abs);
-            Err("请在系统文件管理器 -> CineeCatch 目录中浏览".to_string())
+            android_bridge_post_sync(
+                window.app_handle(),
+                "/open-folder",
+                serde_json::json!({ "path": clean_abs }),
+            )?;
+            Ok(())
         }
     }
 }

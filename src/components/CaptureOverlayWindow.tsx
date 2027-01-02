@@ -131,7 +131,7 @@ function hitTestHandle(pt: Point, crop: CropBox): HandleKind {
 }
 
 function cursorForHandle(h: HandleKind, hasTool: boolean): string {
-  if (hasTool) return "crosshair";
+  // v0.51.0 Item #12: Always show edge/corner resize cursors even after selecting an annotation tool!
   switch (h) {
     case "nw":
     case "se":
@@ -146,7 +146,7 @@ function cursorForHandle(h: HandleKind, hasTool: boolean): string {
     case "w":
       return "ew-resize";
     case "move":
-      return "move";
+      return hasTool ? "crosshair" : "move";
     default:
       return "crosshair";
   }
@@ -985,65 +985,11 @@ export const CaptureOverlayWindow: React.FC = () => {
 
     const pt = { x: e.clientX, y: e.clientY };
 
-    // Annotation drawing inside committed crop
-    if (crop && activeTool) {
-      if (
-        pt.x < crop.x ||
-        pt.x > crop.x + crop.w ||
-        pt.y < crop.y ||
-        pt.y > crop.y + crop.h
-      ) {
-        return;
-      }
-
-      if (activeTool === "badge") {
-        setShapes((prev) => [
-          ...prev,
-          {
-            id: makeId(),
-            tool: "badge",
-            color: strokeColor,
-            strokeWidth,
-            start: pt,
-            badgeNumber: badgeCounter,
-          },
-        ]);
-        setBadgeCounter((n) => n + 1);
-        return;
-      }
-
-      if (activeTool === "text") {
-        setTextInputPos(pt);
-        setTextInputVal("");
-        return;
-      }
-
-      setDraftShape({
-        id: makeId(),
-        tool: activeTool,
-        color: strokeColor,
-        strokeWidth: activeTool === "highlighter" ? strokeWidth * 1.4 : strokeWidth,
-        points:
-          activeTool === "pen" ||
-          activeTool === "highlighter" ||
-          activeTool === "mosaic"
-            ? [pt]
-            : undefined,
-        start: pt,
-        end: pt,
-      });
-      return;
-    }
-
-    // If crop already exists, check if user grabbed a corner/edge handle or inside to move!
+    // v0.51.0 Item #12: ALWAYS allow grabbing the 8 corner/edge resize handles FIRST to expand/shrink
+    // the crop box — even after selecting an annotation tool and drawing shapes/text/mosaic!
     if (crop) {
       const hit = hitTestHandle(pt, crop);
-      if (hit === "move") {
-        setDragAction({ type: "move", origin: pt, startCrop: { ...crop } });
-        setLoupePoint(null);
-        return;
-      }
-      if (hit) {
+      if (hit && hit !== "move") {
         setDragAction({
           type: "resize",
           handle: hit,
@@ -1053,7 +999,58 @@ export const CaptureOverlayWindow: React.FC = () => {
         setLoupePoint(pt);
         return;
       }
-      // Clicked outside existing crop -> start fresh selection
+
+      // Annotation drawing inside committed crop (away from the 8 resize handles)
+      if (activeTool) {
+        if (hit !== "move") {
+          return;
+        }
+
+        if (activeTool === "badge") {
+          setShapes((prev) => [
+            ...prev,
+            {
+              id: makeId(),
+              tool: "badge",
+              color: strokeColor,
+              strokeWidth,
+              start: pt,
+              badgeNumber: badgeCounter,
+            },
+          ]);
+          setBadgeCounter((n) => n + 1);
+          return;
+        }
+
+        if (activeTool === "text") {
+          setTextInputPos(pt);
+          setTextInputVal("");
+          return;
+        }
+
+        setDraftShape({
+          id: makeId(),
+          tool: activeTool,
+          color: strokeColor,
+          strokeWidth: activeTool === "highlighter" ? strokeWidth * 1.4 : strokeWidth,
+          points:
+            activeTool === "pen" ||
+            activeTool === "highlighter" ||
+            activeTool === "mosaic"
+              ? [pt]
+              : undefined,
+          start: pt,
+          end: pt,
+        });
+        return;
+      }
+
+      if (hit === "move") {
+        setDragAction({ type: "move", origin: pt, startCrop: { ...crop } });
+        setLoupePoint(null);
+        return;
+      }
+      // Clicked outside existing crop (when no annotation tool active) -> start fresh selection
     }
 
     // Start new region drag (with smart-snap fallback if user just clicks without dragging!)
@@ -1153,21 +1150,18 @@ export const CaptureOverlayWindow: React.FC = () => {
       return;
     }
 
-    // Idle hover:
+    // Idle hover: ALWAYS detect the 8 corner/edge handles even when an annotation tool is active! (v0.51.0 Item #12)
     if (!crop) {
       setHoverSnap(findBestSnapAt(pt.x, pt.y));
       setLoupePoint(pt);
-    } else if (!activeTool) {
+    } else {
       const h = hitTestHandle(pt, crop);
       setHoverHandle(h);
-      // Show loupe automatically when hovering near any corner/edge handle too!
       if (h && h !== "move") {
         setLoupePoint(pt);
       } else {
         setLoupePoint(null);
       }
-    } else {
-      setLoupePoint(null);
     }
   };
 

@@ -2292,6 +2292,17 @@ textarea:focus,
     height: auto;
   }
 
+  /* v0.51.0 Item #17: Mobile OCR recognized text box grows cleanly with text length instead of staying squished */
+  .ocr-pane {
+    height: auto;
+  }
+
+  .ocr-result-textarea {
+    flex: none;
+    min-height: 220px;
+    overflow-y: auto;
+  }
+
   /* Compact iOS Whiteboard layout */
   .whiteboard-layout {
     height: auto;
@@ -3218,6 +3229,10 @@ textarea:focus,
   .wb-equal-row-4,
   .centered-btn-group.cols-4 {
     grid-template-columns: repeat(2, minmax(112px, 168px));
+  }
+  /* v0.51.0 Item #18: Balanced 2x2 + full-width primary action bar when Mobile Whiteboard has 5 buttons */
+  .wb-equal-row-4.wb-mobile-5-actions .btn-primary {
+    grid-column: 1 / -1;
   }
 }
 
@@ -6624,22 +6639,42 @@ body.app-hidden .overlay-toolbar-flowing {
   flex-shrink: 0;
 }
 
-/* v0.50.0 Item #6: CineeDrop desktop top-right Guide / Changelog / Settings strictly equal-width capsule pills */
-.cineedrop-desktop-header-pills {
+/* v0.51.0 Item #19: CineeDrop top-right Guide / Changelog / Settings unified square outline buttons!
+   Equal-width square outline buttons when wide; smartly collapse ALL THREE into uniform icon-only small square buttons when space is tight or on mobile! */
+.cineedrop-header-squares {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 7px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
-.cineedrop-desktop-header-pills .btn {
+.cineedrop-header-squares .btn {
   width: 100%;
   min-width: 0;
   height: 30px;
   min-height: 30px;
   padding: 0 11px;
+  border-radius: 7px;
   justify-content: center;
   white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.cineedrop-header-squares.is-mobile-icon-only {
+  grid-template-columns: repeat(3, 32px);
+  gap: 6px;
+}
+
+.cineedrop-header-squares.is-mobile-icon-only .btn {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 7px;
+}
+
+.cineedrop-header-squares.is-mobile-icon-only .btn span {
+  display: none;
 }
 
 @media (max-width: 860px) {
@@ -6649,27 +6684,61 @@ body.app-hidden .overlay-toolbar-flowing {
   }
 }
 
-@media (max-width: 560px) {
-  /* v0.50.0 Item #4: Keep CineeDrop desktop header clean even when resized down to 380px narrow sidebar width */
+@media (max-width: 580px) {
+  /* v0.50.0 Item #4: Compact padding before collapsing into uniform icon-only squares */
   .app-shell.app-flavor-drop .mobile-top-header {
     padding: calc(8px + env(safe-area-inset-top, 0px)) 10px 8px;
   }
-  .cineedrop-desktop-header-pills {
+  .cineedrop-header-squares:not(.is-mobile-icon-only) {
     gap: 5px;
   }
-  .cineedrop-desktop-header-pills .btn {
-    padding: 0 7px;
+  .cineedrop-header-squares:not(.is-mobile-icon-only) .btn {
+    padding: 0 8px;
     font-size: 11.5px;
   }
 }
 
-@media (max-width: 460px) {
-  .cineedrop-desktop-header-pills .btn span {
+@media (max-width: 520px) {
+  /* v0.51.0 Item #19: Smartly collapse ALL THREE CineeDrop top-right buttons uniformly into icon-only small squares whenever space is tight (phones & narrow desktop windows) */
+  .cineedrop-header-squares {
+    grid-template-columns: repeat(3, 32px);
+    gap: 5px;
+  }
+  .cineedrop-header-squares .btn {
+    width: 32px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0;
+    border-radius: 7px;
+  }
+  .cineedrop-header-squares .btn span {
     display: none;
   }
-  .cineedrop-desktop-header-pills .btn {
-    padding: 0 9px;
-  }
+}
+
+/* v0.51.0 Items #7 & #8: Backup-Reminder Confirmation Modal (Clear History / Clear Logs) */
+.backup-confirm-backdrop {
+  z-index: 10020;
+}
+
+.backup-confirm-modal-card {
+  width: min(440px, 92vw);
+  max-width: 92vw;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+}
+
+.backup-confirm-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.backup-confirm-actions {
+  margin-top: 2px;
 }
 
 .app-shell.app-flavor-drop .app-main {

@@ -875,6 +875,9 @@ enum RoomEnvelope {
         batch_total: Option<u32>,
         #[serde(default)]
         is_auto_sync: Option<bool>,
+        /// "sender" | "receiver" — prevents delayed receiver 99.5%/99.6% merge/verify ACKs from ever spawning a phantom incoming bar on the Sender! (v0.51.0)
+        #[serde(default)]
+        sender_role: Option<String>,
     },
     /// End-of-batch manifest verification request: verifies count, names/rel_paths & sizes on Receiver (v0.42.0 Item #14)
     #[serde(rename = "batch_verify_req")]
@@ -2160,6 +2163,7 @@ async fn finalize_incoming_stream_file(
             batch_index: stream_arc.batch_index,
             batch_total: stream_arc.batch_total,
             is_auto_sync: Some(stream_arc.is_auto_sync),
+            sender_role: Some("receiver".to_string()),
         };
         if let Ok(pkt) = encrypt_envelope(dl_key, &sync_env) {
             let live_c = dl_state
@@ -3741,6 +3745,7 @@ impl CloudRoomState {
                                 batch_index,
                                 batch_total,
                                 is_auto_sync: Some(is_auto_sync),
+                                sender_role: Some("sender".to_string()),
                             };
                             if let Ok(pkt) = encrypt_envelope(&k, &env) {
                                 if is_critical_state {
@@ -4767,6 +4772,7 @@ impl CloudRoomState {
                                                         batch_index: w_bidx,
                                                         batch_total: w_btot,
                                                         is_auto_sync: Some(w_auto),
+                                                        sender_role: Some("sender".to_string()),
                                                     };
                                                     if let Ok(pkt) = encrypt_envelope(&w_key, &sync_env) {
                                                         spawn_publish(c, w_topic.clone(), pkt);
@@ -4860,6 +4866,7 @@ impl CloudRoomState {
                                                                 batch_index: w_bidx,
                                                                 batch_total: w_btot,
                                                                 is_auto_sync: Some(w_auto),
+                                                                sender_role: Some("sender".to_string()),
                                                             };
                                                         if let Ok(pkt) =
                                                             encrypt_envelope(&w_key, &sync_env)
@@ -5371,6 +5378,10 @@ impl CloudRoomState {
                     ),
                 );
                 if !is_auto_sync {
+                    self.completed_streams.write().insert(
+                        transfer_id.clone(),
+                        (total_bytes, payload_sha256.clone(), None, Instant::now()),
+                    );
                     if kind == "file" {
                         self.p2p_state.push_or_merge_file_history(
                             batch_id,
@@ -5851,6 +5862,10 @@ impl CloudRoomState {
         }
 
         if !is_auto_sync {
+            self.completed_streams.write().insert(
+                transfer_id.clone(),
+                (total_bytes, payload_sha256.clone(), None, Instant::now()),
+            );
             let elapsed = started.elapsed().as_secs_f64().max(0.05);
             emit_prog(
                 total_bytes,
@@ -5924,11 +5939,44 @@ fn dispatch_decrypted_envelope_nonblocking(
                 let mut peers = state.peers.write();
                 let name_lc = sender_name.trim().to_lowercase();
                 let os_lc = os.trim().to_lowercase();
+                let os_family = |raw: &str| -> &'static str {
+                    let s = raw.trim().to_lowercase();
+                    if s.contains("ios") || s.contains("iphone") || s.contains("ipad") {
+                        "ios"
+                    } else if s.contains("android") {
+                        "android"
+                    } else if s.contains("mac") || s.contains("darwin") {
+                        "macos"
+                    } else if s.contains("win") {
+                        "windows"
+                    } else if s.contains("linux") || s.contains("ubuntu") || s.contains("debian") {
+                        "linux"
+                    } else {
+                        ""
+                    }
+                };
+                let incoming_family = os_family(&os_lc);
                 let before_len = peers.len();
                 peers.retain(|existing_id, entry| {
-                    existing_id == &sender_id
-                        || entry.device_name.trim().to_lowercase() != name_lc
-                        || entry.os.trim().to_lowercase() != os_lc
+                    if existing_id == &sender_id {
+                        return true;
+                    }
+                    if entry.device_name.trim().to_lowercase() != name_lc {
+                        return true;
+                    }
+                    let existing_os_lc = entry.os.trim().to_lowercase();
+                    if existing_os_lc == os_lc {
+                        return false;
+                    }
+                    // v0.51.0 Item #13: Also evict stale OFFLINE ghost entries of the same device whose OS string
+                    // changed version format (e.g., "iOS" vs "iOS 27.3"), preventing duplicate offline queue jobs!
+                    if !entry.online
+                        && !incoming_family.is_empty()
+                        && os_family(&existing_os_lc) == incoming_family
+                    {
+                        return false;
+                    }
+                    true
                 });
                 let evicted = peers.len() != before_len;
 
@@ -6170,6 +6218,7 @@ fn dispatch_decrypted_envelope_nonblocking(
             batch_index,
             batch_total,
             is_auto_sync,
+            sender_role,
         } => {
             if sender_id == my_id {
                 return;
@@ -6286,9 +6335,14 @@ fn dispatch_decrypted_envelope_nonblocking(
                     },
                 );
             } else {
-                // Case C (v0.49.0 Item #3): Pre-init probing OR <= 128 KB MQTT `assemblies` incoming sync!
-                // Guarantees Receiver IMMEDIATELY mirrors Sender's progress bar (including channel negotiation,
-                // small-file MQTT lane, stalled badge, error, and cancel) with ZERO one-sided desync!
+                // Case C (v0.49.0 Item #3 + v0.51.0 phantom 99.5% guard): Pre-init probing OR <= 128 KB MQTT `assemblies` incoming sync!
+                // CRITICAL: NEVER execute Case C for Receiver->Sender verification syncs (`sender_role == "receiver"` or percent >= 99.5),
+                // otherwise a delayed 99.5% merge packet arriving after outgoing completion spawns a phantom "正在接收 99.5%" bar on the Sender!
+                if sender_role.as_deref() == Some("receiver")
+                    || (sender_role.is_none() && percent.unwrap_or(0.0) >= 99.4)
+                {
+                    return;
+                }
                 if is_auto_sync.unwrap_or(false) {
                     return;
                 }
@@ -8439,6 +8493,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                         batch_index: stream_arc.batch_index,
                         batch_total: stream_arc.batch_total,
                         is_auto_sync: Some(stream_arc.is_auto_sync),
+                        sender_role: Some("receiver".to_string()),
                     };
                     if let Ok(pkt) = encrypt_envelope(&dl_key, &sync_env) {
                         let live_c = dl_state

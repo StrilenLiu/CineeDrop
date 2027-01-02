@@ -416,6 +416,21 @@ export async function pickLocalImageAsDataUrl(): Promise<{
   };
 }
 
+export async function saveImageToPhotoLibrary(
+  imageBase64: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    const a = document.createElement("a");
+    a.href = imageBase64;
+    a.download = formatCineeCatchFilename("Board", "png");
+    a.click();
+    return a.download;
+  }
+  return invoke<string>("save_image_to_photo_library", {
+    imageBase64,
+  });
+}
+
 let mobilePickerBusy = false;
 
 async function stageDialogPathsOnMobile(rawPaths: string[]): Promise<string[]> {
